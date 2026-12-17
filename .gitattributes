@@ -1,2 +1,211 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+"""
+Progressive tax scale + estimated-tax helpers: reference implementation for the
+Gemini tax-professional skill.
+
+IMPORTANT: every rate, bound, wage base and threshold in this file is a
+PLACEHOLDER used to prove the logic works. They are NOT real tax figures.
+Before use, replace them with figures for the right jurisdiction and tax year
+from an official source (tax authority website, statute, revenue procedure)
+and record the source URL next to each figure.
+
+Prepared for review by a qualified tax professional. Not tax advice.
+Standard library only (Python 3.9+).
+"""
+
+from __future__ import annotations
+
+# ---------------------------------------------------------------------------
+# 1. Progressive scale
+# ---------------------------------------------------------------------------
+
+# (lower_bound, upper_bound or None for "and above", marginal_rate)
+# PLACEHOLDER VALUES, replace from an official source.
+BRACKETS = [
+    (0, 10_000, 0.10),
+    (10_000, 40_000, 0.20),
+    (40_000, 90_000, 0.30),
+    (90_000, None, 0.40),
+]
+
+
+def validate_brackets(brackets):
+    """Fail loudly on gaps, overlaps, bad rates or a missing top bracket."""
+    if not brackets:
+        raise ValueError("No brackets supplied.")
+    if brackets[0][0] != 0:
+        raise ValueError("First bracket must start at 0.")
+    for i, (low, high, rate) in enumerate(brackets):
+        if not 0 <= rate <= 1:
+            raise ValueError(f"Bracket {i + 1}: rate {rate} is not between 0 and 1.")
+        last = i == len(brackets) - 1
+        if last and high is not None:
+            raise ValueError("Top bracket must have no upper bound (use None).")
+        if not last:
+            if high is None or high <= low:
+                raise ValueError(f"Bracket {i + 1}: upper bound must exceed lower bound.")
+            if brackets[i + 1][0] != high:
+                raise ValueError(f"Gap or overlap between bracket {i + 1} and {i + 2}.")
+    return True
+
+
+def build_scale(brackets=BRACKETS):
+    """Return table rows: bracket #, from, to, rate, cumulative tax at bracket start."""
+    validate_brackets(brackets)
+    rows, cumulative = [], 0.0
+    for i, (low, high, rate) in enumerate(brackets, start=1):
+        rows.append(
+            {
+                "bracket": i,
+                "from": low,
+                "to": high,
+                "rate": rate,
+                "cumulative_tax_at_start": round(cumulative, 2),
+            }
+        )
+        if high is not None:
+            cumulative += (high - low) * rate
+    return rows
+
+
+def calculate_tax(income, brackets=BRACKETS, deduction=0.0):
+    """
+    Tax on `income` after subtracting `deduction` (floor of zero taxable income).
+    Returns taxable income, tax, effective rate (on gross income), marginal rate.
+    """
+    validate_brackets(brackets)
+    if income < 0:
+        raise ValueError("Income cannot be negative.")
+    taxable = max(0.0, income - deduction)
+    tax, marginal = 0.0, brackets[0][2]
+    for low, high, rate in brackets:
+        if taxable <= low:
+            break
+        top = taxable if high is None else min(taxable, high)
+        tax += (top - low) * rate
+        marginal = rate
+    return {
+        "income": income,
+        "deduction": deduction,
+        "taxable_income": round(taxable, 2),
+        "tax": round(tax, 2),
+        "effective_rate": round(tax / income, 4) if income else 0.0,
+        "marginal_rate": marginal,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Self-employment tax (US federal structure; figures are parameters)
+# ---------------------------------------------------------------------------
+
+def se_tax(
+    net_profit,
+    ss_wage_base,          # PLACEHOLDER: look up for the tax year
+    w2_ss_wages=0.0,       # wages already subject to Social Security tax
+    se_factor=0.9235,      # verify against current statute
+    ss_rate=0.124,
+    medicare_rate=0.029,
+    minimum_se_earnings=400,
+):
+    """
+    Returns (se_tax, deductible_half). Excludes Additional Medicare Tax, which
+    has filing-status thresholds; handle it separately and cite the source.
+    """
+    net_se_earnings = max(0.0, net_profit) * se_factor
+    if net_se_earnings < minimum_se_earnings:
+        return 0.0, 0.0
+    ss_room = max(0.0, ss_wage_base - w2_ss_wages)
+    ss = ss_rate * min(net_se_earnings, ss_room)
+    medicare = medicare_rate * net_se_earnings
+    total = ss + medicare
+    return round(total, 2), round(total / 2, 2)
+
+
+# ---------------------------------------------------------------------------
+# 3. Estimated-payment helpers
+# ---------------------------------------------------------------------------
+
+def annualize(ytd_net, months_elapsed):
+    """Straight-line annualization. Ask first if the business is seasonal."""
+    if not 1 <= months_elapsed <= 12:
+        raise ValueError("months_elapsed must be 1-12.")
+    return ytd_net / months_elapsed * 12
+
+
+def required_annual_payment(
+    current_year_tax,
+    prior_year_tax,
+    prior_year_agi,
+    married_filing_separately=False,
+):
+    """
+    Safe-harbor structure for individuals (IRC 6654(d)(1)): the lesser of
+    90% of current-year tax or 100% (110% if prior AGI exceeds the threshold)
+    of prior-year tax. Thresholds are parameters; verify them for the year.
+    """
+    threshold = 75_000 if married_filing_separately else 150_000
+    prior_pct = 1.10 if prior_year_agi > threshold else 1.00
+    return round(min(0.90 * current_year_tax, prior_pct * prior_year_tax), 2)
+
+
+def remaining_installment(total_annual_liability, paid_so_far, quarters_left):
+    """Evenly spread what is still owed. If no quarters are left it is due with the return."""
+    if quarters_left <= 0:
+        return {"due_with_return": round(max(0.0, total_annual_liability - paid_so_far), 2)}
+    return {
+        "per_quarter": round(max(0.0, total_annual_liability - paid_so_far) / quarters_left, 2)
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Self-tests: hand-verifiable against the PLACEHOLDER brackets above
+# ---------------------------------------------------------------------------
+
+def _run_tests():
+    cases = [
+        # income, expected tax (placeholder brackets)
+        (0, 0.0),
+        (10_000, 1_000.0),                        # 10,000 x 10%
+        (40_000, 7_000.0),                        # 1,000 + 30,000 x 20%
+        (60_000, 13_000.0),                       # 7,000 + 20,000 x 30%
+        (100_000, 25_000.0),                      # 7,000 + 50,000 x 30% + 10,000 x 40% = 7,000+15,000+4,000 = 26,000 check below
+    ]
+    # Recompute the last case by hand: 1,000 + 6,000 + 15,000 + 4,000 = 26,000
+    cases[-1] = (100_000, 26_000.0)
+
+    for income, expected in cases:
+        got = calculate_tax(income)["tax"]
+        assert abs(got - expected) < 0.01, f"income {income}: expected {expected}, got {got}"
+
+    # Scale table: cumulative tax at the start of each bracket
+    table = build_scale()
+    assert [r["cumulative_tax_at_start"] for r in table] == [0.0, 1_000.0, 7_000.0, 22_000.0]
+
+    # Deduction floors taxable income at zero
+    assert calculate_tax(5_000, deduction=9_000)["tax"] == 0.0
+
+    # Validation catches a gap
+    try:
+        validate_brackets([(0, 10_000, 0.1), (12_000, None, 0.2)])
+        raise AssertionError("gap not detected")
+    except ValueError:
+        pass
+
+    # Safe harbor: 90% of 20,000 = 18,000 vs 100% of 15,000 = 15,000 -> 15,000
+    assert required_annual_payment(20_000, 15_000, 100_000) == 15_000.0
+    # High prior AGI uses 110%: min(18,000, 16,500) = 16,500
+    assert required_annual_payment(20_000, 15_000, 200_000) == 16_500.0
+
+    # SE tax is zero below the minimum
+    assert se_tax(100, ss_wage_base=100_000) == (0.0, 0.0)
+
+    print("All self-tests passed (placeholder figures only).")
+
+
+if __name__ == "__main__":
+    _run_tests()
+    print("\nExample scale (placeholder brackets):")
+    for row in build_scale():
+        print(row)
+    print("\nExample calculation at 60,000:", calculate_tax(60_000))
